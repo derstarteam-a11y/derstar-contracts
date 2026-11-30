@@ -109,10 +109,25 @@ contract ProtocolVaultTest is TradingBase {
         (uint32 ask, uint64 avail) = callVault.quote(call110, Side.Sell, 10);
         assertEq(ask, 436);
         assertEq(avail, 10);
-        // 200 lots: utilisation 20% adds 2000 * 0.2^2 = 80 bps: 2 192.07 / 5 -> 439 ticks.
+        // 200 lots: series utilisation 20%, but they lock 2 of the vault's 5 BTC: 40% adds
+        // 2000 * 0.4^2 = 320 bps: 2 241.80 / 5 -> 449 ticks.
         (ask,) = callVault.quote(call110, Side.Sell, 200);
-        assertEq(ask, 439);
+        assertEq(ask, 449);
         // With only 1 BTC of collateral the same request is capped at 100 lots (util 10%: 436).
+    }
+
+    function test_askRisesWithTheShareOfTheVaultInUse() public {
+        _seedCallVault(5e8);
+        assertEq(callVault.capitalAtRoll(), 5e8);
+        // A huge per-series cap: only the whole-vault share can raise the price.
+        vm.prank(admin);
+        callVault.setRisk(500, 2_000, 1_000_000, 200, 1 hours, 2 hours, 10_000);
+        (uint32 before,) = callVault.quote(call110, Side.Sell, 10);
+        assertEq(before, 436); // 10 lots lock 2% of 5 BTC: +0.8 bps
+        _buy(alice, call110, 150, 1_000);
+        // 160 of 500 lots' worth of collateral in use: 32% adds 2000 * 0.32^2 = 205 bps: 2 217.97 / 5 -> 444.
+        (uint32 later,) = callVault.quote(call110, Side.Sell, 10);
+        assertEq(later, 444);
     }
 
     function test_putAskAndCollateralCap() public {
@@ -120,9 +135,10 @@ contract ProtocolVaultTest is TradingBase {
         putVault.requestDeposit(5_000e6);
         putVault.rollEpoch(0);
         _noExpiryCap(putVault);
-        // Fair $2 532.27 * 1.05 / 5 -> 532 ticks; 5 000 USDC backs 5 lots of a 100k put.
+        // 5 000 USDC backs 5 lots of a 100k put. They lock the whole vault: utilisation 100% adds
+        // 20%: fair $2 532.27 * 1.25 / 5 -> 634 ticks.
         (uint32 ask, uint64 avail) = putVault.quote(put100, Side.Sell, 50);
-        assertEq(ask, 532);
+        assertEq(ask, 634);
         assertEq(avail, 5);
     }
 
@@ -162,11 +178,11 @@ contract ProtocolVaultTest is TradingBase {
         _bid(bob, call110, 300, 5);
         // The vault holds no USDC yet, so it has no bid of its own to take asks with.
         vm.expectRevert();
-        callVault.fillResting(call110, Side.Buy);
+        callVault.fillResting(call110, Side.Buy, 5);
 
         // The vault sells into the bid its ask reaches, at the bid's own price; the lower bid waits.
         uint256 vaultUsdc = clr.freeBalance(address(callVault), address(usdc));
-        assertEq(callVault.fillResting(call110, Side.Sell), 6);
+        assertEq(callVault.fillResting(call110, Side.Sell, 6), 6);
         assertEq(token.balanceOf(alice, call110), 6);
         assertEq(clr.shortOf(address(callVault), call110), 6);
         assertEq(clr.freeBalance(address(callVault), address(wbtc)), 1e8 - 6 * 1e6);
@@ -178,7 +194,7 @@ contract ProtocolVaultTest is TradingBase {
 
         // Only bob's 300 bid is left: below the ask, so nothing to take.
         vm.expectRevert();
-        callVault.fillResting(call110, Side.Sell);
+        callVault.fillResting(call110, Side.Sell, 5);
         assertEq(token.balanceOf(bob, call110), 0);
     }
 
@@ -188,7 +204,7 @@ contract ProtocolVaultTest is TradingBase {
         callVault.setRisk(500, 2_000, 1_000, 4, 1 hours, 2 hours, 10_000); // at most 4 lots per trade
         _deposit(alice, usdc, 100_000e6);
         uint64 id = _bid(alice, call110, 450, 10);
-        assertEq(callVault.fillResting(call110, Side.Sell), 4);
+        assertEq(callVault.fillResting(call110, Side.Sell, 10), 4);
         (,,,, uint64 left) = book.getOrder(id);
         assertEq(left, 6); // the rest keeps resting
         assertEq(token.balanceOf(alice, call110), 4);
@@ -202,7 +218,7 @@ contract ProtocolVaultTest is TradingBase {
         book.revokeRole(book.EXECUTOR_ROLE(), address(callVault));
         vm.stopPrank();
         vm.expectRevert();
-        callVault.fillResting(call110, Side.Sell);
+        callVault.fillResting(call110, Side.Sell, 2);
     }
 
     function test_callVaultBidIsBoundByUsdcItEarned() public {

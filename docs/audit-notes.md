@@ -19,6 +19,8 @@ Trust assumptions and known behaviour, so review time goes to what is not alread
 ## Protocol vaults
 
 - Vaults quote Black–Scholes fair value from Chainlink spot and the IvFeed smile, plus a spread (5%) and a utilisation markup. Quotes can lag the market by up to one Chainlink update and one smile update (3 min); fast moves can let takers trade against a stale quote. Mitigation is operational: per-trade and per-series limits, the per-expiry cap, and spread settings.
+- Utilisation markup: `utilBps * util^2`, where util after the trade is the higher of the series' open interest against `maxOIPerSeries` and the share of the vault's capital in use (`capitalAtRoll` minus free collateral, plus this trade's collateral). `capitalAtRoll` is set at each roll (free plus collateral locked in open expiries) and grows with `donateUsdc` in the put vault. It is an estimate between rolls: premiums a put vault earns lower the measured use, losses settled mid-epoch raise it.
+- `fillResting(seriesId, side, lots)` (anyone may call; a keeper does) lets a vault take resting orders its current quote for `lots` reaches, through `OrderBook.takeFor`: each vault holds EXECUTOR_ROLE on the book and only ever passes itself as the taker. Orders fill at their own prices; the vault pays the taker fee. Clearing settles a vault taker from its free balance (`_netTransfer`), never from a wallet.
 - Vaults do not hedge delta. Covered calls and cash-secured puts carry the usual directional risk for depositors.
 
 ## Known limitations
