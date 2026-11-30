@@ -9,7 +9,8 @@ import {IIvFeed} from "../interfaces/IIvFeed.sol";
 /// @notice Implied volatility published by our keeper (Deribit/Bybit marks fitted to a smile).
 /// This is the protocol's main off-chain trust point, so the contract bounds what the keeper
 /// can do: absolute vol limits, bounds on the smile's shape, a cap on how far ATM vol may jump in
-/// one update, and staleness. The keeper cross-checks two venues before it publishes.
+/// one update, a minimum time between updates of one expiry (so the jump cap cannot be chained
+/// within seconds), and staleness. The keeper cross-checks two venues before it publishes.
 contract IvFeed is IIvFeed, AccessControl {
     bytes32 public constant PUBLISHER_ROLE = keccak256("PUBLISHER_ROLE");
 
@@ -19,6 +20,9 @@ contract IvFeed is IIvFeed, AccessControl {
     uint32 public maxAge = 15 minutes;
     uint32 public maxAbsSkew = 3_000_000; // |skew| <= 3.0 vol per unit of ln(K/S)
     uint32 public maxAbsCurv = 30_000_000; // |curv| <= 30.0
+    /// @notice One expiry takes at most one update per this many seconds. Without it a publisher key
+    /// could chain jump-capped updates (even inside one call) and move vol to its bounds at once.
+    uint32 public minInterval = 60;
 
     mapping(uint8 => mapping(uint64 => Smile)) internal _smiles;
 
@@ -40,6 +44,9 @@ contract IvFeed is IIvFeed, AccessControl {
             if (_abs(s.skew) > maxAbsSkew || _abs(s.curv) > maxAbsCurv) revert ShapeOutOfBounds(e, s.skew, s.curv);
 
             Smile storage prev = _smiles[underlying][e];
+            if (prev.updatedAt != 0 && prev.updatedAt + minInterval > block.timestamp) {
+                revert TooSoon(e, prev.updatedAt);
+            }
             // The jump cap applies only against a fresh value, so a stalled feed can recover.
             if (prev.updatedAt + maxAge >= block.timestamp && prev.atmVol != 0) {
                 uint256 diff = s.atmVol > prev.atmVol ? s.atmVol - prev.atmVol : prev.atmVol - s.atmVol;
@@ -77,9 +84,18 @@ contract IvFeed is IIvFeed, AccessControl {
         external
         onlyRole(DEFAULT_ADMIN_ROLE)
     {
-        if (minVol_ == 0 || maxVol_ <= minVol_ || maxJumpBps_ == 0 || maxAge_ == 0) revert InvalidConfig();
+        if (minVol_ == 0 || maxVol_ <= minVol_ || maxJumpBps_ == 0 || maxAge_ <= minInterval) {
+            revert InvalidConfig();
+        }
         (minVol, maxVol, maxJumpBps, maxAge) = (minVol_, maxVol_, maxJumpBps_, maxAge_);
         emit BoundsSet(minVol_, maxVol_, maxJumpBps_, maxAge_);
+    }
+
+    /// @notice Below maxAge, so a feed can always be refreshed before it goes stale.
+    function setMinInterval(uint32 minInterval_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (minInterval_ == 0 || minInterval_ >= maxAge) revert InvalidConfig();
+        minInterval = minInterval_;
+        emit MinIntervalSet(minInterval_);
     }
 
     function setShapeBounds(uint32 maxAbsSkew_, uint32 maxAbsCurv_) external onlyRole(DEFAULT_ADMIN_ROLE) {
