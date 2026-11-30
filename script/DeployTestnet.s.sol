@@ -215,6 +215,8 @@ contract DeployTestnet is Script {
         if (di != 0) v.setRisk(500, 2_000, 1_000, 200, di < 1 days ? 10 minutes : 30 minutes, 2 hours, 5_000);
         clearing.setVault(address(v), true);
         book.setVaultFor(underlying, uint8(optType), address(v));
+        // fillResting: the vault takes resting orders its quote reaches, through OrderBook.takeFor.
+        book.grantRole(book.EXECUTOR_ROLE(), address(v));
     }
 
     /// @dev First deposit: an empty vault rolls at once, so the shares are minted right away.

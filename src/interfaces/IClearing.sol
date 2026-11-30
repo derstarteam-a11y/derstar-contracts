@@ -92,5 +92,6 @@ interface IClearing {
     function oracle() external view returns (IOracleAdapter);
     function totalShort(uint256 seriesId) external view returns (uint64);
     function isVault(address account) external view returns (bool);
+    function orderBook() external view returns (address);
     function token() external view returns (IOptionToken);
 }

@@ -396,9 +396,16 @@ contract Clearing is IClearing, AccessControl, ReentrancyGuard {
         }
     }
 
+    /// @dev A vault taker (OrderBook.fillFromVault) settles from its free balance, as a vault maker does.
     function _netTransfer(address taker, address tkn, uint256 inAmt, uint256 outAmt) internal {
-        if (inAmt > outAmt) IERC20(tkn).safeTransferFrom(taker, address(this), inAmt - outAmt);
-        else if (outAmt > inAmt) IERC20(tkn).safeTransfer(taker, outAmt - inAmt);
+        if (isVault[taker]) {
+            if (inAmt > outAmt) _debitFree(taker, tkn, inAmt - outAmt);
+            else freeBalance[taker][tkn] += outAmt - inAmt;
+        } else if (inAmt > outAmt) {
+            IERC20(tkn).safeTransferFrom(taker, address(this), inAmt - outAmt);
+        } else if (outAmt > inAmt) {
+            IERC20(tkn).safeTransfer(taker, outAmt - inAmt);
+        }
     }
 
     function _consumeBidReserve(uint64 orderId, address maker, uint256 amount) internal {

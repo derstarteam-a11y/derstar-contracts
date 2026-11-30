@@ -12,6 +12,7 @@ import {IClearing} from "../interfaces/IClearing.sol";
 import {ISeriesRegistry} from "../interfaces/ISeriesRegistry.sol";
 import {IOracleAdapter} from "../interfaces/IOracleAdapter.sol";
 import {IIvFeed} from "../interfaces/IIvFeed.sol";
+import {IOrderBook} from "../interfaces/IOrderBook.sol";
 import {Series, Side, OptionType, SeriesState, UnderlyingConfig} from "../types/DerstarTypes.sol";
 import {SeriesId} from "../libraries/SeriesId.sol";
 import {BlackScholes} from "../libraries/BlackScholes.sol";
@@ -134,7 +135,7 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
 
     // ================================================================ quoting
 
-    function quote(uint256 seriesId, Side vaultSide, uint64 lots) external view returns (uint32, uint64) {
+    function quote(uint256 seriesId, Side vaultSide, uint64 lots) public view returns (uint32, uint64) {
         if (paused || lots == 0) return (0, 0);
         Series memory s = SeriesId.decode(seriesId);
         if (s.optType != optType || !serves[s.underlying]) return (0, 0);
@@ -152,6 +153,17 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
         // Per contract, USDC: the settlement reserve (Clearing.SETTLEMENT_RESERVE_PPM = 600 of the strike)
         // plus a bound on the maker fee, 0.03% of spot (twice today's maker rate; the premium cap only lowers it).
         return _bid(uint256(s.strike) * 600 + spot * 3 / 1e6, cfg, fairUsdc, room, lots);
+    }
+
+    /// @notice Takes the resting orders of `seriesId` that this vault's quote reaches: the vault trades
+    /// as a taker (OrderBook.takeFor, so the book needs EXECUTOR_ROLE for this vault), at the orders'
+    /// own prices, up to what it quotes now, paying from its Clearing balance. Anyone may call it (a
+    /// keeper does): a limit order no longer waits for a live counterparty once the vault's price meets it.
+    /// Reverts when nothing crosses.
+    function fillResting(uint256 seriesId, Side vaultSide) external nonReentrant returns (uint64 filled) {
+        (uint32 price, uint64 avail) = quote(seriesId, vaultSide, type(uint64).max);
+        if (avail == 0) revert InvalidAmount();
+        return IOrderBook(clearing.orderBook()).takeFor(address(this), seriesId, vaultSide, avail, price);
     }
 
     function _ask(uint256 seriesId, UnderlyingConfig memory cfg, uint256 fairUsdc, uint64 oi, uint64 lots)

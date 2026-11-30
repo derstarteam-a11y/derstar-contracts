@@ -54,6 +54,8 @@ contract ProtocolVaultTest is TradingBase {
         clr.setVault(address(putVault), true);
         book.setVaultFor(BTC, uint8(OptionType.Call), address(callVault));
         book.setVaultFor(BTC, uint8(OptionType.Put), address(putVault));
+        book.grantRole(book.EXECUTOR_ROLE(), address(callVault));
+        book.grantRole(book.EXECUTOR_ROLE(), address(putVault));
         vm.stopPrank();
     }
 
@@ -147,6 +149,60 @@ contract ProtocolVaultTest is TradingBase {
         assertEq(_buy(alice, call110, 10, 500), 10);
         assertEq(clr.shortOf(mm, call110), 4);
         assertEq(clr.shortOf(address(callVault), call110), 6);
+    }
+
+    // ---------------------------------------------------------------- resting orders
+
+    function test_fillRestingTakesBidsTheVaultAskReaches() public {
+        _seedCallVault(1e8);
+        // Alice bids 440, above the vault's ask (436); bob bids 300, below it.
+        _deposit(alice, usdc, 100_000e6);
+        _deposit(bob, usdc, 100_000e6);
+        uint64 aliceOrder = _bid(alice, call110, 440, 6);
+        _bid(bob, call110, 300, 5);
+        // The vault holds no USDC yet, so it has no bid of its own to take asks with.
+        vm.expectRevert();
+        callVault.fillResting(call110, Side.Buy);
+
+        // The vault sells into the bid its ask reaches, at the bid's own price; the lower bid waits.
+        uint256 vaultUsdc = clr.freeBalance(address(callVault), address(usdc));
+        assertEq(callVault.fillResting(call110, Side.Sell), 6);
+        assertEq(token.balanceOf(alice, call110), 6);
+        assertEq(clr.shortOf(address(callVault), call110), 6);
+        assertEq(clr.freeBalance(address(callVault), address(wbtc)), 1e8 - 6 * 1e6);
+        assertGt(clr.freeBalance(address(callVault), address(usdc)), vaultUsdc + 440 * 50_000 * 6 * 98 / 100); // premium at the bid price, less the taker fee
+        (address maker,,,,) = book.getOrder(aliceOrder);
+        assertEq(maker, address(0)); // filled and gone, reserve released
+        assertEq(clr.reservedBalance(alice, address(usdc)), 0);
+        _assertBacked(call110);
+
+        // Only bob's 300 bid is left: below the ask, so nothing to take.
+        vm.expectRevert();
+        callVault.fillResting(call110, Side.Sell);
+        assertEq(token.balanceOf(bob, call110), 0);
+    }
+
+    function test_fillRestingIsCappedByTheVaultQuote() public {
+        _seedCallVault(1e8);
+        vm.prank(admin);
+        callVault.setRisk(500, 2_000, 1_000, 4, 1 hours, 2 hours, 10_000); // at most 4 lots per trade
+        _deposit(alice, usdc, 100_000e6);
+        uint64 id = _bid(alice, call110, 450, 10);
+        assertEq(callVault.fillResting(call110, Side.Sell), 4);
+        (,,,, uint64 left) = book.getOrder(id);
+        assertEq(left, 6); // the rest keeps resting
+        assertEq(token.balanceOf(alice, call110), 4);
+    }
+
+    function test_fillRestingNeedsExecutorRole() public {
+        _seedCallVault(1e8);
+        _deposit(alice, usdc, 100_000e6);
+        _bid(alice, call110, 450, 2);
+        vm.startPrank(admin);
+        book.revokeRole(book.EXECUTOR_ROLE(), address(callVault));
+        vm.stopPrank();
+        vm.expectRevert();
+        callVault.fillResting(call110, Side.Sell);
     }
 
     function test_callVaultBidIsBoundByUsdcItEarned() public {
