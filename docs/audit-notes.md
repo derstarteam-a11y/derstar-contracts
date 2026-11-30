@@ -6,7 +6,7 @@ Trust assumptions and known behaviour, so review time goes to what is not alread
 
 - **Admin** (mainnet: 2-of-3 Safe behind a 48 h timelock) changes parameters only within bounds set in code. It cannot move user funds or upgrade contracts (no proxies).
 - **Guardian** can pause new trades. Withdrawals of free funds, order cancellation, settlement and payouts stay open during a pause.
-- **Keeper** holds two roles: series listing (SeriesRegistry) and volatility publication (IvFeed). IvFeed bounds every value and every step (5%–300%, ATM change ≤ 30% per update, |skew| ≤ 3, |curv| ≤ 30, stale after 15 min). The smile is the protocol's main offchain trust point.
+- **Keeper** holds two roles: series listing (SeriesRegistry) and volatility publication (IvFeed). IvFeed bounds every value and every step (5%–300%, ATM change ≤ 30% per update, at most one update per expiry per `minInterval` (60 s) so a stolen publisher key cannot chain capped steps, |skew| ≤ 3, |curv| ≤ 30, stale after 15 min). The smile is the protocol's main offchain trust point.
 - **EXECUTOR_ROLE** on OrderBook is granted only to StopOrders. `takeFor` trades on behalf of a stop's owner: it can spend the owner's USDC allowance to Clearing for a buy-back, bounded by the owner's own limit price and position size.
 
 ## Oracles
