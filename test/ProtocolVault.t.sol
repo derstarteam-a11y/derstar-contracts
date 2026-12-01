@@ -277,6 +277,34 @@ contract ProtocolVaultTest is TradingBase {
         assertEq(token.balanceOf(address(callVault), call110), avail);
     }
 
+    function test_donatedAssetGrowsCallVaultCapitalAtOnce() public {
+        _seedCallVault(1e8);
+        (, uint64 before) = callVault.quote(call110, Side.Sell, type(uint64).max);
+        uint256 capBefore = callVault.capitalAtRoll();
+        uint256 navBefore = callVault.navUsd();
+
+        _give(admin, wbtc, 1e8);
+        vm.startPrank(admin);
+        wbtc.approve(address(callVault), 1e8);
+        callVault.donateAsset(1e8);
+        vm.stopPrank();
+
+        assertEq(clr.freeBalance(address(callVault), address(wbtc)), 2e8);
+        assertEq(callVault.capitalAtRoll(), capBefore + 1e8);
+        assertGt(callVault.navUsd(), navBefore);
+        (, uint64 after_) = callVault.quote(call110, Side.Sell, type(uint64).max);
+        assertGt(after_, before, "writes more without waiting for the roll");
+    }
+
+    function test_donateAssetIsAdminOnly() public {
+        _give(alice, wbtc, 1e8);
+        vm.startPrank(alice);
+        wbtc.approve(address(callVault), 1e8);
+        vm.expectRevert();
+        callVault.donateAsset(1e8);
+        vm.stopPrank();
+    }
+
     function test_donateIsAdminOnly() public {
         _give(alice, usdc, 1e6);
         vm.startPrank(alice);
