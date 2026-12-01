@@ -10,6 +10,8 @@ import {Clearing} from "../src/core/Clearing.sol";
 import {OrderBook} from "../src/core/OrderBook.sol";
 import {ProtocolVault} from "../src/core/ProtocolVault.sol";
 import {StopOrders} from "../src/core/StopOrders.sol";
+import {AgentRegistry} from "../src/core/AgentRegistry.sol";
+import {FeeCollector} from "../src/core/FeeCollector.sol";
 import {IOrderBook} from "../src/interfaces/IOrderBook.sol";
 import {IIvFeed} from "../src/interfaces/IIvFeed.sol";
 import {IClearing} from "../src/interfaces/IClearing.sol";
@@ -31,7 +33,7 @@ import {UnderlyingConfig, OptionType} from "../src/types/DerstarTypes.sol";
 /// Env: PRIVATE_KEY, KEEPER (address), DEMO_INTERVAL (seconds, 0 = Friday calendar),
 /// BTC_FEED / ETH_FEED (Chainlink on Arbitrum Sepolia; empty = deploy mock feeds the keeper
 /// pushes to), SEQUENCER_FEED (Chainlink L2 uptime feed; empty = no sequencer checks),
-/// FEE_RECIPIENT (default: deployer), BTC_API3 / ETH_API3 (API3 dAPI proxies for the backup
+/// FEE_RECIPIENT (default: a FeeCollector owned by the deployer, as on mainnet), BTC_API3 / ETH_API3 (API3 dAPI proxies for the backup
 /// oracle; empty = no backup), CLOSED_TESTNET (default true: faucets only for invited wallets),
 /// GATEKEEPER (backend wallet that admits wallets redeeming an invite code), USDC / WBTC / WETH /
 /// ACCESS (existing test tokens and invite list to keep on a redeploy). KEEPER gets the
@@ -51,7 +53,9 @@ contract DeployTestnet is Script {
     IvFeed internal ivFeed;
     Clearing internal clearing;
     OrderBook internal book;
+    AgentRegistry internal agents;
     StopOrders internal stops;
+    FeeCollector internal collector;
     ProtocolVault internal btcCalls;
     ProtocolVault internal ethCalls;
     ProtocolVault internal puts;
@@ -93,10 +97,12 @@ contract DeployTestnet is Script {
         vm.serializeAddress(k, "ivFeed", address(ivFeed));
         vm.serializeAddress(k, "clearing", address(clearing));
         vm.serializeAddress(k, "orderBook", address(book));
+        vm.serializeAddress(k, "agentRegistry", address(agents));
         vm.serializeAddress(k, "stopOrders", address(stops));
         vm.serializeAddress(k, "vaultBtcCalls", address(btcCalls));
         vm.serializeAddress(k, "vaultEthCalls", address(ethCalls));
         vm.serializeAddress(k, "vaultPuts", address(puts));
+        vm.serializeAddress(k, "feeCollector", address(collector));
         string memory json = vm.serializeUint(k, "demoInterval", registry.demoInterval());
         vm.createDir("deployments", true);
         vm.writeJson(json, string.concat("deployments/", vm.toString(block.chainid), ".json"));
@@ -165,8 +171,18 @@ contract DeployTestnet is Script {
             oracle.setBackupFeed(1, IApi3ReaderProxy(vm.envAddress("ETH_API3")));
         }
         ivFeed = new IvFeed(deployer, keeper);
-        clearing = new Clearing(deployer, registry, token, oracle, vm.envOr("FEE_RECIPIENT", deployer));
-        book = new OrderBook(deployer, registry, clearing);
+        clearing = new Clearing(deployer, registry, token, oracle, deployer);
+        // Fees go to a FeeCollector, as on mainnet (there the Timelock owns it); FEE_RECIPIENT overrides.
+        collector = new FeeCollector(IClearing(address(clearing)), deployer);
+        clearing.setFees(
+            clearing.notionalFeePpm(),
+            clearing.makerFeePpm(),
+            clearing.premiumCapPpm(),
+            clearing.settlementFeePpm(),
+            vm.envOr("FEE_RECIPIENT", address(collector))
+        );
+        agents = new AgentRegistry();
+        book = new OrderBook(deployer, registry, clearing, agents);
         registry.setClearing(address(clearing));
         token.setClearing(address(clearing));
         clearing.setOrderBook(address(book));
@@ -211,6 +227,8 @@ contract DeployTestnet is Script {
         if (di != 0) v.setRisk(500, 2_000, 1_000, 200, di < 1 days ? 10 minutes : 30 minutes, 2 hours, 5_000);
         clearing.setVault(address(v), true);
         book.setVaultFor(underlying, uint8(optType), address(v));
+        // fillResting: the vault takes resting orders its quote reaches, through OrderBook.takeFor.
+        book.grantRole(book.EXECUTOR_ROLE(), address(v));
     }
 
     /// @dev First deposit: an empty vault rolls at once, so the shares are minted right away.
@@ -244,5 +262,6 @@ contract DeployTestnet is Script {
         console2.log("Vault BTC calls", address(btcCalls));
         console2.log("Vault ETH calls", address(ethCalls));
         console2.log("Vault puts", address(puts));
+        console2.log("FeeCollector", address(collector));
     }
 }

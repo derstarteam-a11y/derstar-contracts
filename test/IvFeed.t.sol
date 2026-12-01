@@ -89,6 +89,7 @@ contract IvFeedTest is Test {
         e[0] = E;
         IIvFeed.Smile[] memory s = new IIvFeed.Smile[](1);
         s[0] = IIvFeed.Smile(700_000, 0, 0, 0); // +40% > 30% cap
+        vm.warp(block.timestamp + 60);
         vm.prank(publisher);
         vm.expectRevert(abi.encodeWithSelector(IIvFeed.JumpTooLarge.selector, E, uint32(500_000), uint32(700_000)));
         feed.push(0, e, s);
@@ -104,5 +105,69 @@ contract IvFeedTest is Test {
         IIvFeed.Smile[] memory s = new IIvFeed.Smile[](0);
         vm.expectRevert();
         feed.push(0, e, s);
+    }
+
+    function _push2(uint32 a, uint32 b) internal {
+        uint64[] memory e = new uint64[](2);
+        (e[0], e[1]) = (E, E);
+        IIvFeed.Smile[] memory s = new IIvFeed.Smile[](2);
+        s[0] = IIvFeed.Smile(a, 0, 0, 0);
+        s[1] = IIvFeed.Smile(b, 0, 0, 0);
+        vm.prank(publisher);
+        feed.push(0, e, s);
+    }
+
+    /// A stolen publisher key cannot chain jump-capped steps: not in one call, not in back-to-back calls.
+    function test_minIntervalStopsChainedJumps() public {
+        _push(500_000, 0, 0);
+        uint40 t0 = uint40(block.timestamp);
+        vm.warp(block.timestamp + 60);
+
+        // Same expiry twice in one call: the second step is too soon.
+        vm.expectRevert(abi.encodeWithSelector(IIvFeed.TooSoon.selector, E, uint40(block.timestamp)));
+        _push2(360_000, 260_000);
+        assertEq(feed.smile(0, E).atmVol, 500_000);
+        assertEq(feed.smile(0, E).updatedAt, t0);
+
+        // Back-to-back calls: the second is too soon until a full interval has passed.
+        _push(360_000, 0, 0);
+        vm.warp(block.timestamp + 59);
+        vm.prank(publisher);
+        uint64[] memory e = new uint64[](1);
+        e[0] = E;
+        IIvFeed.Smile[] memory s = new IIvFeed.Smile[](1);
+        s[0] = IIvFeed.Smile(260_000, 0, 0, 0);
+        vm.expectRevert(abi.encodeWithSelector(IIvFeed.TooSoon.selector, E, uint40(block.timestamp - 59)));
+        feed.push(0, e, s);
+        vm.warp(block.timestamp + 1);
+        _push(260_000, 0, 0);
+        assertEq(feed.smile(0, E).atmVol, 260_000);
+    }
+
+    function test_firstPushAndOtherExpiriesNotBlocked() public {
+        _push(500_000, 0, 0);
+        uint64[] memory e = new uint64[](1);
+        e[0] = E + 7 days;
+        IIvFeed.Smile[] memory s = new IIvFeed.Smile[](1);
+        s[0] = IIvFeed.Smile(500_000, 0, 0, 0);
+        vm.prank(publisher);
+        feed.push(0, e, s); // a different expiry in the same second is fine
+        assertTrue(feed.isFresh(0, E + 7 days));
+    }
+
+    function test_setMinIntervalBounds() public {
+        vm.expectRevert();
+        feed.setMinInterval(30);
+        vm.startPrank(admin);
+        vm.expectRevert(IIvFeed.InvalidConfig.selector);
+        feed.setMinInterval(0);
+        vm.expectRevert(IIvFeed.InvalidConfig.selector);
+        feed.setMinInterval(15 minutes); // must stay below maxAge
+        feed.setMinInterval(120);
+        assertEq(feed.minInterval(), 120);
+        // maxAge cannot drop to or below the interval
+        vm.expectRevert(IIvFeed.InvalidConfig.selector);
+        feed.setBounds(50_000, 3_000_000, 3_000, 120);
+        vm.stopPrank();
     }
 }
