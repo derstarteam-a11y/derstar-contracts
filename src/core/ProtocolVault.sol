@@ -511,10 +511,21 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     /// @notice Adds USDC to the vault's Clearing balance as a gift to its LPs. A call vault earns
     /// USDC only by selling; this lets it bid (buy options) from the start.
     function donateUsdc(uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        IERC20(usdc).safeTransferFrom(msg.sender, address(this), amount);
-        IERC20(usdc).forceApprove(address(clearing), amount);
-        clearing.deposit(usdc, amount);
-        if (asset == usdc) capitalAtRoll += amount; // the put vault's capital grows at once
+        _donate(usdc, amount);
+    }
+
+    /// @notice Adds the vault's own asset (WBTC / WETH for a call vault) to its free balance at once,
+    /// without waiting for the next roll. Like donateUsdc: no shares are minted, so the gift raises
+    /// the NAV of the shares already out.
+    function donateAsset(uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _donate(asset, amount);
+    }
+
+    function _donate(address tkn, uint256 amount) internal {
+        IERC20(tkn).safeTransferFrom(msg.sender, address(this), amount);
+        IERC20(tkn).forceApprove(address(clearing), amount);
+        clearing.deposit(tkn, amount);
+        if (tkn == asset) capitalAtRoll += amount; // the vault's capital grows at once
     }
 
     function setServes(uint8 underlying, bool on) external onlyRole(DEFAULT_ADMIN_ROLE) {
