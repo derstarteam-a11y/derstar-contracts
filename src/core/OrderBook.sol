@@ -461,7 +461,7 @@ contract OrderBook is IOrderBook, AccessControl, ReentrancyGuard {
         Side opp = _opposite(side);
         w.vault = vaultFor[_vaultKey(seriesId)];
         if (w.vault != address(0)) {
-            (w.vPrice, w.vAvail) = IQuoteVault(w.vault).quote(seriesId, opp, lots);
+            (w.vPrice, w.vAvail) = IQuoteVault(w.vault).quote(seriesId, opp, lots, taker);
             if (w.vPrice == 0 || w.vPrice > MAX_TICK) w.vAvail = 0;
         }
 

@@ -57,6 +57,10 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     uint32 public minTimeToExpiry = 1 hours;
     uint32 public maxSpotAge = 2 hours;
     bool public paused;
+    /// @notice While an expiry's vol is stale (keeper behind, venues disagree), the vault still lets
+    /// holders close at the last published smile, for up to this long after it was published, at
+    /// twice the usual spread. New positions wait for a fresh vol.
+    uint256 public constant MAX_STALE_AGE = 6 hours;
 
     // Epochs
     struct Request {
@@ -138,12 +142,32 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
 
     // ================================================================ quoting
 
-    function quote(uint256 seriesId, Side vaultSide, uint64 lots) public view returns (uint32, uint64) {
+    /// @inheritdoc IQuoteVault
+    function quote(uint256 seriesId, Side vaultSide, uint64 lots, address taker) public view returns (uint32, uint64) {
         if (paused || lots == 0) return (0, 0);
         Series memory s = SeriesId.decode(seriesId);
         if (s.optType != optType || !serves[s.underlying]) return (0, 0);
         if (block.timestamp + minTimeToExpiry > s.expiry) return (0, 0);
-        if (!ivFeed.isFresh(s.underlying, s.expiry)) return (0, 0);
+        uint256 f = ivFeed.freshness(s.underlying, s.expiry, MAX_STALE_AGE);
+        if (f > 1 || (f == 1 && taker == address(0))) return (0, 0);
+        if (f == 1) {
+            // Stale vol, closing only: a long `taker` holds (the vault buys) or a short they owe (the vault sells).
+            uint256 open = clearing.openLots(taker, seriesId, vaultSide == Side.Buy);
+            // forge-lint: disable-next-line(unsafe-typecast) -- below lots, a uint64
+            if (open < lots) lots = uint64(open);
+            if (lots == 0) return (0, 0);
+        }
+        (uint32 ticks, uint64 avail) = _priced(seriesId, vaultSide, lots);
+        if (f == 0 || avail == 0) return (ticks, avail);
+        // ... and at twice the spread: the vault asks spreadBps more and bids spreadBps less.
+        uint256 t = uint256(ticks) * (vaultSide == Side.Sell ? BPS + spreadBps : BPS - spreadBps) / BPS;
+        if (t == 0 || t > MAX_TICK) return (0, 0);
+        // forge-lint: disable-next-line(unsafe-typecast) -- bounded by MAX_TICK
+        return (uint32(t), avail);
+    }
+
+    function _priced(uint256 seriesId, Side vaultSide, uint64 lots) internal view returns (uint32, uint64) {
+        Series memory s = SeriesId.decode(seriesId);
         (bool ok, uint256 spot) = _freshSpot(s.underlying);
         if (!ok) return (0, 0);
 
@@ -165,7 +189,7 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     /// `lots`: the size to quote for, usually the crossing orders' total (a bigger size quotes a higher
     /// ask). Reverts when nothing crosses.
     function fillResting(uint256 seriesId, Side vaultSide, uint64 lots) external nonReentrant returns (uint64 filled) {
-        (uint32 price, uint64 avail) = quote(seriesId, vaultSide, lots);
+        (uint32 price, uint64 avail) = quote(seriesId, vaultSide, lots, address(0));
         if (avail == 0) revert InvalidAmount();
         return IOrderBook(clearing.orderBook()).takeFor(address(this), seriesId, vaultSide, avail, price);
     }

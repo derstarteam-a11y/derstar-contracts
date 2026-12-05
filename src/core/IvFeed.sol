@@ -76,8 +76,14 @@ contract IvFeed is IIvFeed, AccessControl {
     }
 
     function isFresh(uint8 underlying, uint64 expiry) external view returns (bool) {
+        return freshness(underlying, expiry, 0) == 0;
+    }
+
+    function freshness(uint8 underlying, uint64 expiry, uint256 staleLimit) public view returns (uint256) {
         Smile memory s = _smiles[underlying][expiry];
-        return s.atmVol != 0 && s.updatedAt + maxAge >= block.timestamp;
+        if (s.atmVol == 0) return 2;
+        if (s.updatedAt + maxAge >= block.timestamp) return 0;
+        return s.updatedAt + staleLimit >= block.timestamp ? 1 : 2;
     }
 
     function setBounds(uint32 minVol_, uint32 maxVol_, uint32 maxJumpBps_, uint32 maxAge_)

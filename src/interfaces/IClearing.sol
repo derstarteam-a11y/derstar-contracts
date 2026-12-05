@@ -85,6 +85,8 @@ interface IClearing {
     function freeBalance(address account, address token) external view returns (uint256);
     function reservedBalance(address account, address token) external view returns (uint256);
     function shortOf(address account, uint256 seriesId) external view returns (uint64);
+    /// @notice What `account` can close in `seriesId`: the long they hold (`long`), or the short they owe.
+    function openLots(address account, uint256 seriesId, bool long) external view returns (uint256);
     function coveredShort(address account, uint256 seriesId) external view returns (uint64);
     function coverCredit(address account, uint256 seriesId) external view returns (uint64);
     function notionalFeePpm() external view returns (uint32);
