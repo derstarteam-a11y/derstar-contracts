@@ -170,4 +170,15 @@ contract IvFeedTest is Test {
         feed.setBounds(50_000, 3_000_000, 3_000, 120);
         vm.stopPrank();
     }
+
+    function test_freshness() public {
+        assertEq(feed.freshness(0, E, 6 hours), 2, "none");
+        _push(500_000, 0, 0);
+        assertEq(feed.freshness(0, E, 6 hours), 0);
+        vm.warp(block.timestamp + 16 minutes);
+        assertEq(feed.freshness(0, E, 6 hours), 1);
+        assertFalse(feed.isFresh(0, E));
+        vm.warp(block.timestamp + 6 hours);
+        assertEq(feed.freshness(0, E, 6 hours), 2);
+    }
 }

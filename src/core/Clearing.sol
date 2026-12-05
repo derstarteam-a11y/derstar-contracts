@@ -588,6 +588,10 @@ contract Clearing is IClearing, AccessControl, ReentrancyGuard {
 
     /// @notice Settlement fee reserve that every long lot of `seriesId` carries, in USDC.
     /// Paid by whoever receives the lot, handed back when it is sold on, burned or settled.
+    function openLots(address account, uint256 seriesId, bool long) external view returns (uint256) {
+        return long ? token.balanceOf(account, seriesId) : shortOf[account][seriesId];
+    }
+
     function reservePerLot(uint256 seriesId) public view returns (uint256) {
         Series memory s = SeriesId.decode(seriesId);
         return _ceilDiv(uint256(s.strike) * SETTLEMENT_RESERVE_PPM, registry.config(s.underlying).lotsPerContract);
