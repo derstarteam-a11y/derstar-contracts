@@ -344,6 +344,27 @@ contract ProtocolVaultTest is TradingBase {
         assertEq(usdc.balanceOf(address(putVault)), 0, "nothing idle in the vault");
     }
 
+    /// Regression: donateUsdc on a USDC vault must not shrink the vault's unlimited approval to
+    /// Clearing, or the next roll cannot redeposit the payout of the longs it holds.
+    function test_donateToPutVaultKeepsRollWorking() public {
+        vm.prank(lp);
+        putVault.requestDeposit(100_000e6);
+        putVault.rollEpoch(0);
+        _give(admin, usdc, 1_000e6);
+        vm.startPrank(admin);
+        usdc.approve(address(putVault), 1_000e6);
+        putVault.donateUsdc(1_000e6);
+        vm.stopPrank();
+        assertEq(usdc.allowance(address(putVault), address(clr)), type(uint256).max);
+
+        assertEq(_sell(bob, put100, 20, 1), 20);
+        _expireAt(95_000);
+        uint256 freeBefore = clr.freeBalance(address(putVault), address(usdc));
+        putVault.rollEpoch(FRI_NOV06);
+        assertEq(token.balanceOf(address(putVault), put100), 0);
+        assertGt(clr.freeBalance(address(putVault), address(usdc)), freeBefore);
+    }
+
     function test_longCapPerSeries() public {
         vm.prank(lp);
         putVault.requestDeposit(500_000e6);

@@ -547,7 +547,10 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
 
     function _donate(address tkn, uint256 amount) internal {
         IERC20(tkn).safeTransferFrom(msg.sender, address(this), amount);
-        IERC20(tkn).forceApprove(address(clearing), amount);
+        // The vault asset already has the constructor's unlimited approval, which the roll needs to
+        // redeposit payouts. Re-approving `amount` would overwrite it and leave 0 after this deposit
+        // (testnet put vault, Dec 2026: every roll then reverted ERC20InsufficientAllowance).
+        if (tkn != asset) IERC20(tkn).forceApprove(address(clearing), amount);
         clearing.deposit(tkn, amount);
         if (tkn == asset) capitalAtRoll += amount; // the vault's capital grows at once
     }
