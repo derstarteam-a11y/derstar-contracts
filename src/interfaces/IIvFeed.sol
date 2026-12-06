@@ -28,4 +28,7 @@ interface IIvFeed {
     function smile(uint8 underlying, uint64 expiry) external view returns (Smile memory);
     function iv(uint8 underlying, uint64 expiry, uint64 strike, uint256 spot1e8) external view returns (uint256 vol1e6);
     function isFresh(uint8 underlying, uint64 expiry) external view returns (bool);
+
+    /// @notice 0: fresh. 1: stale, but published at most `staleLimit` seconds ago. 2: older, or none.
+    function freshness(uint8 underlying, uint64 expiry, uint256 staleLimit) external view returns (uint256);
 }

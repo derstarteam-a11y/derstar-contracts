@@ -31,7 +31,7 @@ contract MockQuoteVault is IQuoteVault {
         clearing.deposit(token, amount);
     }
 
-    function quote(uint256 seriesId, Side vaultSide, uint64) external view returns (uint32, uint64) {
+    function quote(uint256 seriesId, Side vaultSide, uint64, address) external view returns (uint32, uint64) {
         uint64 avail = size[seriesId][vaultSide];
         // Buying back is capped by what the vault is short, like the real vault.
         if (vaultSide == Side.Buy) {
