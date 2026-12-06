@@ -159,6 +159,8 @@ contract DeployMainnet is HandoffGovernance {
         d.book.setVolPricing(d.oracle, 2 hours, 64);
         d.stops = new StopOrders(IOrderBook(address(d.book)), d.clearing, d.registry, IIvFeed(address(d.ivFeed)));
         d.book.grantRole(d.book.EXECUTOR_ROLE(), address(d.stops));
+        // API wallets: price band around the model price and daily limit need the book, stops and pricing.
+        d.agents.init(address(d.book), address(d.stops), d.registry, d.oracle, d.ivFeed);
     }
 
     function _vault(

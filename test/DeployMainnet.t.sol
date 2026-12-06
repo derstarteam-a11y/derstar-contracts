@@ -73,6 +73,9 @@ contract DeployMainnetTest is Test {
         assertEq(d.registry.quoteToken(), e.usdc);
         assertEq(d.registry.demoInterval(), 0);
         assertTrue(d.book.hasRole(d.book.EXECUTOR_ROLE(), address(d.stops)));
+        assertEq(d.agents.book(), address(d.book), "API wallets wired to the book");
+        assertEq(d.agents.stops(), address(d.stops));
+        assertEq(address(d.agents.ivFeed()), address(d.ivFeed));
         assertTrue(d.book.hasRole(d.book.EXECUTOR_ROLE(), address(d.puts)));
         assertTrue(d.clearing.isVault(address(d.btcCalls)) && d.clearing.isVault(address(d.puts)));
         assertTrue(d.registry.isCollateral(e.wbtc) && d.registry.isCollateral(e.weth));
