@@ -3,6 +3,7 @@ pragma solidity ^0.8.28;
 
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IOrderBook} from "../interfaces/IOrderBook.sol";
+import {IAgentRegistry} from "../interfaces/IAgentRegistry.sol";
 import {IClearing} from "../interfaces/IClearing.sol";
 import {ISeriesRegistry} from "../interfaces/ISeriesRegistry.sol";
 import {IIvFeed} from "../interfaces/IIvFeed.sol";
@@ -89,8 +90,11 @@ contract StopOrders is ReentrancyGuard {
         nonReentrant
         returns (uint64 stopId)
     {
-        if (account != msg.sender && !book.agents().isAgent(account, msg.sender)) {
-            revert IOrderBook.NotAgent(account, msg.sender);
+        if (account != msg.sender) {
+            IAgentRegistry ag = book.agents();
+            if (!ag.isAgent(account, msg.sender)) revert IOrderBook.NotAgent(account, msg.sender);
+            // An agent's stop limit sits in the account's band around the trigger and counts against its daily limit.
+            ag.useStop(account, msg.sender, seriesId, side, limitTicks, lots, triggerTicks);
         }
         return _place(account, seriesId, side, lots, triggerTicks, limitTicks);
     }

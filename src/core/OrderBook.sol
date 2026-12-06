@@ -126,6 +126,13 @@ contract OrderBook is IOrderBook, AccessControl, ReentrancyGuard {
         return a == address(0) ? msg.sender : a;
     }
 
+    /// @dev Inside an execAs batch: when an agent sent it (AgentRegistry skips the account's own batches),
+    /// the agent's price must sit in the account's band around the model price and counts against its daily limit.
+    function _agentUse(uint256 seriesId, Side side, uint32 priceTicks, uint64 lots) internal {
+        address a = _actor;
+        if (a != address(0)) agents.use(a, msg.sender, seriesId, side, priceTicks, lots);
+    }
+
     // ================================================================ makers
 
     function placeOrder(uint256 seriesId, Side side, uint32 priceTicks, uint64 lots)
@@ -198,6 +205,7 @@ contract OrderBook is IOrderBook, AccessControl, ReentrancyGuard {
         if (lots == 0) revert InvalidSize();
         // forge-lint: disable-next-line(unsafe-typecast) -- bounded by MAX_TICK above
         uint16 tick = uint16(priceTicks);
+        _agentUse(seriesId, side, priceTicks, lots);
 
         // Post-only: a bid must stay below the best ask, an ask above the best bid.
         if (side == Side.Buy) {
@@ -238,6 +246,7 @@ contract OrderBook is IOrderBook, AccessControl, ReentrancyGuard {
         if (lots == 0) revert InvalidSize();
         bytes32 key = _key(seriesId, side);
         if (volOrderCount[key] >= maxVolOrdersPerSide) revert TooManyVolOrders(seriesId, side);
+        _agentUse(seriesId, side, limitTicks, lots);
 
         orderId = ++nextOrderId;
         address maker = _sender();
@@ -362,6 +371,7 @@ contract OrderBook is IOrderBook, AccessControl, ReentrancyGuard {
         if (block.timestamp > deadline) revert Expired(deadline);
         if (lots == 0) revert InvalidSize();
         if (!registry.isTradable(seriesId)) revert SeriesNotTradable(seriesId);
+        _agentUse(seriesId, side, limit, lots);
 
         Fill[] memory fills;
         (fills, filled) = _collect(seriesId, side, lots, limit, taker);
@@ -461,7 +471,7 @@ contract OrderBook is IOrderBook, AccessControl, ReentrancyGuard {
         Side opp = _opposite(side);
         w.vault = vaultFor[_vaultKey(seriesId)];
         if (w.vault != address(0)) {
-            (w.vPrice, w.vAvail) = IQuoteVault(w.vault).quote(seriesId, opp, lots);
+            (w.vPrice, w.vAvail) = IQuoteVault(w.vault).quote(seriesId, opp, lots, taker);
             if (w.vPrice == 0 || w.vPrice > MAX_TICK) w.vAvail = 0;
         }
 
