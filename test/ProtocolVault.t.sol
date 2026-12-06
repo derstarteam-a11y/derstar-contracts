@@ -688,4 +688,61 @@ contract ProtocolVaultTest is TradingBase {
         assertApproxEqAbs(outA, a, 2);
         assertApproxEqAbs(outB, b, 2);
     }
+
+    // ------------------------------------------------------------ Dec 6 2026 contract review
+
+    function _seedPutVault(uint256 amount) internal {
+        vm.prank(lp);
+        putVault.requestDeposit(amount);
+        putVault.rollEpoch(0);
+        vm.prank(lp);
+        putVault.claim();
+    }
+
+    /// The vault must not value its open options at a spot older than its own maxSpotAge.
+    function test_navRefusesStaleSpot() public {
+        _seedPutVault(500_000e6);
+        assertGt(_buy(alice, put100, 5, 2000), 0);
+        vm.warp(block.timestamp + 3 hours); // spot is now 3 h old: under the oracle's 26 h, over the vault's 2 h
+        _pushVol(500_000);
+        vm.expectRevert(abi.encodeWithSelector(ProtocolVault.StaleSpot.selector, BTC));
+        putVault.navUsd();
+    }
+
+    function test_setRiskRejectsZeroSpread() public {
+        vm.prank(admin);
+        vm.expectRevert(ProtocolVault.InvalidConfig.selector);
+        putVault.setRisk(0, 2_000, 1_000, 200, 1 hours, 2 hours, 5_000);
+    }
+
+    /// After settlement both legs must go through redeem / claimShort, which charge the settlement fee.
+    function test_netPositionsOnlyBeforeSettlement() public {
+        _deposit(mm, wbtc, 1e8);
+        _ask(mm, call110, 250, 10);
+        _buy(alice, call110, 10, 250);
+        vm.prank(alice);
+        token.safeTransferFrom(alice, mm, call110, 4, "");
+        _expireAt(120_000);
+        vm.prank(mm);
+        vm.expectRevert(abi.encodeWithSelector(IClearing.SeriesNotTradable.selector, call110));
+        clr.netPositions(call110);
+    }
+
+    /// A busy window: 600 rounds in the last 30 minutes still settles by TWAP.
+    function test_twapWalksSixHundredRounds() public {
+        uint64 start = FRI_NOV06 - 30 minutes;
+        vm.warp(FRI_NOV06);
+        vm.startPrank(admin);
+        btcFeed.pushPriceAt(100_000e8, start - 10);
+        for (uint256 i; i < 600; ++i) {
+            btcFeed.pushPriceAt(int256(100_000e8 + (i % 2) * 100e8), uint64(start + i * 3));
+        }
+        vm.stopPrank();
+        (uint80 latest,,,,) = btcFeed.latestRoundData();
+        uint256 g = gasleft();
+        uint256 p = oracle.finalize(BTC, FRI_NOV06, latest);
+        emit log_named_uint("finalize gas, 600 rounds", g - gasleft());
+        assertGt(p, 100_000e8);
+        assertLt(p, 100_100e8);
+    }
 }
