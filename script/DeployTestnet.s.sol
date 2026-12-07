@@ -189,6 +189,7 @@ contract DeployTestnet is Script {
         book.setVolPricing(oracle, 2 hours, 64);
         stops = new StopOrders(IOrderBook(address(book)), clearing, registry, IIvFeed(address(ivFeed)));
         book.grantRole(book.EXECUTOR_ROLE(), address(stops));
+        agents.init(address(book), address(stops), registry, oracle, IIvFeed(address(ivFeed)));
         if (short_) {
             // Hourly options: trade until 10 minutes before expiry, settle on a 10-minute TWAP.
             registry.setTradingCutoff(10 minutes);

@@ -112,6 +112,7 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     error NothingToCancel();
     error EpochNotReady(uint64 expiry);
     error StaleVol(uint256 seriesId);
+    error StaleSpot(uint8 underlying);
 
     constructor(
         string memory name_,
@@ -483,7 +484,9 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
 
         for (uint256 i; i < _underlyings.length; ++i) {
             uint8 u = _underlyings[i];
-            (, uint256 spot) = _freshSpot(u);
+            (bool ok, uint256 spot) = _freshSpot(u);
+            // A spot older than maxSpotAge must not price the vault's open options (0 = unusable).
+            if (!ok) spot = 0;
             uint64[] memory expiries = registry.listExpiries(u);
             for (uint256 x = scanFrom[u]; x < expiries.length; ++x) {
                 nav += _expiryValue(u, expiries[x], spot, assetPx);
@@ -510,6 +513,7 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
                 value = _usd(clearing.payoffPerLot(ids[j]), assetPx);
             } else {
                 if (expiry > block.timestamp && !ivFeed.isFresh(u, expiry)) revert StaleVol(ids[j]);
+                if (spot == 0) revert StaleSpot(u);
                 value = _fairUsdc(s, spot) * 1e12 / lpc;
             }
             v += SafeCast.toInt256(locked + held * value) - SafeCast.toInt256(lots * value);
@@ -578,7 +582,11 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
         uint32 spotAge,
         uint16 expiryBps
     ) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        if (spread >= BPS || maxOI == 0 || maxPerTrade == 0 || spotAge == 0 || expiryBps == 0 || expiryBps > BPS) {
+        // spread > 0 keeps the vault's ask above its bid, so fillResting can never trade the vault with itself.
+        if (
+            spread == 0 || spread >= BPS || maxOI == 0 || maxPerTrade == 0 || spotAge == 0 || expiryBps == 0
+                || expiryBps > BPS
+        ) {
             revert InvalidConfig();
         }
         (spreadBps, utilBps, maxOIPerSeries, maxLotsPerTrade, minTimeToExpiry, maxSpotAge, maxExpiryBps) =

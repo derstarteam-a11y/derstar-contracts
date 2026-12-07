@@ -141,7 +141,9 @@ contract Clearing is IClearing, AccessControl, ReentrancyGuard {
 
     /// @notice Burns option tokens against the caller's own short in the same series and frees
     /// the collateral. Needed because tokens can arrive by plain ERC-1155 transfer.
+    /// Only before settlement: after it, the long redeems and the short claims, each paying its settlement fee.
     function netPositions(uint256 seriesId) external nonReentrant {
+        if (registry.stateOf(seriesId) != SeriesState.Active) revert SeriesNotTradable(seriesId);
         uint64 shortLots = shortOf[msg.sender][seriesId];
         uint256 held = token.balanceOf(msg.sender, seriesId);
         // forge-lint: disable-next-line(unsafe-typecast) -- held is below a uint64 here
