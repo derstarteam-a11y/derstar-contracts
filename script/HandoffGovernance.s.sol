@@ -30,7 +30,7 @@ contract HandoffGovernance is Script {
         address[3] vaults;
     }
 
-    function run() external {
+    function run() external virtual {
         uint256 pk = vm.envUint("PRIVATE_KEY");
         address safe = vm.envAddress("SAFE");
         uint256 delay = vm.envOr("TIMELOCK_DELAY", uint256(48 hours));
