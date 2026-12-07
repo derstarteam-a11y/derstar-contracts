@@ -18,7 +18,10 @@ import {IApi3ReaderProxy} from "../interfaces/IApi3ReaderProxy.sol";
 /// during the window; if the sequencer was down, the first Chainlink price after recovery; and as
 /// a last resort a governance price through the Timelock.
 contract OracleAdapter is IOracleAdapter, AccessControl {
-    uint256 public constant MAX_ROUNDS = 256;
+    /// @notice Rounds one TWAP may walk. On a sharp move the feed posts a round per 0.05% step, so a
+    /// 30-minute window can hold several hundred; past this cap only the 72 h governance price is left.
+    /// About 8k gas per round: 1024 rounds stay far below Arbitrum's per-transaction gas limit.
+    uint256 public constant MAX_ROUNDS = 1024;
 
     ISeriesRegistry public immutable registry;
     /// @notice Chainlink L2 Sequencer Uptime feed (answer 0 = up). Zero address disables checks.

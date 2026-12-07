@@ -54,6 +54,8 @@ contract ProtocolVaultTest is TradingBase {
         clr.setVault(address(putVault), true);
         book.setVaultFor(BTC, uint8(OptionType.Call), address(callVault));
         book.setVaultFor(BTC, uint8(OptionType.Put), address(putVault));
+        book.grantRole(book.EXECUTOR_ROLE(), address(callVault));
+        book.grantRole(book.EXECUTOR_ROLE(), address(putVault));
         vm.stopPrank();
     }
 
@@ -104,13 +106,28 @@ contract ProtocolVaultTest is TradingBase {
         _seedCallVault(5e8);
         // BS fair at 104k spot, 110k strike, 16.8 days, 50% vol: $2 071.90.
         // 10 lots: 5% spread, utilisation 1% adds ~0: 2 175.50 / 5 -> 436 ticks.
-        (uint32 ask, uint64 avail) = callVault.quote(call110, Side.Sell, 10);
+        (uint32 ask, uint64 avail) = callVault.quote(call110, Side.Sell, 10, address(0));
         assertEq(ask, 436);
         assertEq(avail, 10);
-        // 200 lots: utilisation 20% adds 2000 * 0.2^2 = 80 bps: 2 192.07 / 5 -> 439 ticks.
-        (ask,) = callVault.quote(call110, Side.Sell, 200);
-        assertEq(ask, 439);
+        // 200 lots: series utilisation 20%, but they lock 2 of the vault's 5 BTC: 40% adds
+        // 2000 * 0.4^2 = 320 bps: 2 241.80 / 5 -> 449 ticks.
+        (ask,) = callVault.quote(call110, Side.Sell, 200, address(0));
+        assertEq(ask, 449);
         // With only 1 BTC of collateral the same request is capped at 100 lots (util 10%: 436).
+    }
+
+    function test_askRisesWithTheShareOfTheVaultInUse() public {
+        _seedCallVault(5e8);
+        assertEq(callVault.capitalAtRoll(), 5e8);
+        // A huge per-series cap: only the whole-vault share can raise the price.
+        vm.prank(admin);
+        callVault.setRisk(500, 2_000, 1_000_000, 200, 1 hours, 2 hours, 10_000);
+        (uint32 before,) = callVault.quote(call110, Side.Sell, 10, address(0));
+        assertEq(before, 436); // 10 lots lock 2% of 5 BTC: +0.8 bps
+        _buy(alice, call110, 150, 1_000);
+        // 160 of 500 lots' worth of collateral in use: 32% adds 2000 * 0.32^2 = 205 bps: 2 217.97 / 5 -> 444.
+        (uint32 later,) = callVault.quote(call110, Side.Sell, 10, address(0));
+        assertEq(later, 444);
     }
 
     function test_putAskAndCollateralCap() public {
@@ -118,9 +135,10 @@ contract ProtocolVaultTest is TradingBase {
         putVault.requestDeposit(5_000e6);
         putVault.rollEpoch(0);
         _noExpiryCap(putVault);
-        // Fair $2 532.27 * 1.05 / 5 -> 532 ticks; 5 000 USDC backs 5 lots of a 100k put.
-        (uint32 ask, uint64 avail) = putVault.quote(put100, Side.Sell, 50);
-        assertEq(ask, 532);
+        // 5 000 USDC backs 5 lots of a 100k put. They lock the whole vault: utilisation 100% adds
+        // 20%: fair $2 532.27 * 1.25 / 5 -> 634 ticks.
+        (uint32 ask, uint64 avail) = putVault.quote(put100, Side.Sell, 50, address(0));
+        assertEq(ask, 634);
         assertEq(avail, 5);
     }
 
@@ -149,10 +167,64 @@ contract ProtocolVaultTest is TradingBase {
         assertEq(clr.shortOf(address(callVault), call110), 6);
     }
 
+    // ---------------------------------------------------------------- resting orders
+
+    function test_fillRestingTakesBidsTheVaultAskReaches() public {
+        _seedCallVault(1e8);
+        // Alice bids 440, above the vault's ask (436); bob bids 300, below it.
+        _deposit(alice, usdc, 100_000e6);
+        _deposit(bob, usdc, 100_000e6);
+        uint64 aliceOrder = _bid(alice, call110, 440, 6);
+        _bid(bob, call110, 300, 5);
+        // The vault holds no USDC yet, so it has no bid of its own to take asks with.
+        vm.expectRevert();
+        callVault.fillResting(call110, Side.Buy, 5);
+
+        // The vault sells into the bid its ask reaches, at the bid's own price; the lower bid waits.
+        uint256 vaultUsdc = clr.freeBalance(address(callVault), address(usdc));
+        assertEq(callVault.fillResting(call110, Side.Sell, 6), 6);
+        assertEq(token.balanceOf(alice, call110), 6);
+        assertEq(clr.shortOf(address(callVault), call110), 6);
+        assertEq(clr.freeBalance(address(callVault), address(wbtc)), 1e8 - 6 * 1e6);
+        assertGt(clr.freeBalance(address(callVault), address(usdc)), vaultUsdc + 440 * 50_000 * 6 * 98 / 100); // premium at the bid price, less the taker fee
+        (address maker,,,,) = book.getOrder(aliceOrder);
+        assertEq(maker, address(0)); // filled and gone, reserve released
+        assertEq(clr.reservedBalance(alice, address(usdc)), 0);
+        _assertBacked(call110);
+
+        // Only bob's 300 bid is left: below the ask, so nothing to take.
+        vm.expectRevert();
+        callVault.fillResting(call110, Side.Sell, 5);
+        assertEq(token.balanceOf(bob, call110), 0);
+    }
+
+    function test_fillRestingIsCappedByTheVaultQuote() public {
+        _seedCallVault(1e8);
+        vm.prank(admin);
+        callVault.setRisk(500, 2_000, 1_000, 4, 1 hours, 2 hours, 10_000); // at most 4 lots per trade
+        _deposit(alice, usdc, 100_000e6);
+        uint64 id = _bid(alice, call110, 450, 10);
+        assertEq(callVault.fillResting(call110, Side.Sell, 10), 4);
+        (,,,, uint64 left) = book.getOrder(id);
+        assertEq(left, 6); // the rest keeps resting
+        assertEq(token.balanceOf(alice, call110), 4);
+    }
+
+    function test_fillRestingNeedsExecutorRole() public {
+        _seedCallVault(1e8);
+        _deposit(alice, usdc, 100_000e6);
+        _bid(alice, call110, 450, 2);
+        vm.startPrank(admin);
+        book.revokeRole(book.EXECUTOR_ROLE(), address(callVault));
+        vm.stopPrank();
+        vm.expectRevert();
+        callVault.fillResting(call110, Side.Sell, 2);
+    }
+
     function test_callVaultBidIsBoundByUsdcItEarned() public {
         _seedCallVault(1e8);
         _buy(alice, call110, 10, 500);
-        (uint32 bid, uint64 avail) = callVault.quote(call110, Side.Buy, 50);
+        (uint32 bid, uint64 avail) = callVault.quote(call110, Side.Buy, 50, address(0));
         assertEq(bid, 393); // 2 071.90 * 0.95 / 5
         assertEq(avail, 10);
 
@@ -161,7 +233,7 @@ contract ProtocolVaultTest is TradingBase {
         assertEq(clr.shortOf(address(callVault), call110), 0);
         assertEq(clr.shortOf(alice, call110), 0); // she delivered her tokens, wrote nothing
         assertEq(token.balanceOf(alice, call110), 0);
-        (, avail) = callVault.quote(call110, Side.Buy, 1);
+        (, avail) = callVault.quote(call110, Side.Buy, 1, address(0));
         assertEq(avail, 0);
         assertEq(clr.freeBalance(address(callVault), address(wbtc)), 1e8);
         _assertBacked(call110);
@@ -169,7 +241,7 @@ contract ProtocolVaultTest is TradingBase {
 
     function test_donatedUsdcLetsCallVaultBidAndCountsInNav() public {
         _seedCallVault(1e8);
-        (, uint64 avail) = callVault.quote(call110, Side.Buy, 1);
+        (, uint64 avail) = callVault.quote(call110, Side.Buy, 1, address(0));
         assertEq(avail, 0);
         uint256 navBefore = callVault.navUsd();
 
@@ -180,7 +252,7 @@ contract ProtocolVaultTest is TradingBase {
         vm.stopPrank();
         assertEq(clr.freeBalance(address(callVault), address(usdc)), 10_000e6);
         assertEq(callVault.navUsd(), navBefore + 10_000e18);
-        (uint32 bid, uint64 avail2) = callVault.quote(call110, Side.Buy, 1_000);
+        (uint32 bid, uint64 avail2) = callVault.quote(call110, Side.Buy, 1_000, address(0));
         assertGt(bid, 0);
         assertGt(avail2, 0);
     }
@@ -197,12 +269,40 @@ contract ProtocolVaultTest is TradingBase {
         callVault.donateUsdc(20e6);
         vm.stopPrank();
 
-        (uint32 bid, uint64 avail) = callVault.quote(call110, Side.Buy, 200);
+        (uint32 bid, uint64 avail) = callVault.quote(call110, Side.Buy, 200, address(0));
         assertGt(bid, 0);
         assertGt(avail, 0);
         assertLt(avail, 200, "bounded by USDC");
         assertEq(_sell(bob, call110, avail, 1), avail);
         assertEq(token.balanceOf(address(callVault), call110), avail);
+    }
+
+    function test_donatedAssetGrowsCallVaultCapitalAtOnce() public {
+        _seedCallVault(1e8);
+        (, uint64 before) = callVault.quote(call110, Side.Sell, type(uint64).max, address(0));
+        uint256 capBefore = callVault.capitalAtRoll();
+        uint256 navBefore = callVault.navUsd();
+
+        _give(admin, wbtc, 1e8);
+        vm.startPrank(admin);
+        wbtc.approve(address(callVault), 1e8);
+        callVault.donateAsset(1e8);
+        vm.stopPrank();
+
+        assertEq(clr.freeBalance(address(callVault), address(wbtc)), 2e8);
+        assertEq(callVault.capitalAtRoll(), capBefore + 1e8);
+        assertGt(callVault.navUsd(), navBefore);
+        (, uint64 after_) = callVault.quote(call110, Side.Sell, type(uint64).max, address(0));
+        assertGt(after_, before, "writes more without waiting for the roll");
+    }
+
+    function test_donateAssetIsAdminOnly() public {
+        _give(alice, wbtc, 1e8);
+        vm.startPrank(alice);
+        wbtc.approve(address(callVault), 1e8);
+        vm.expectRevert();
+        callVault.donateAsset(1e8);
+        vm.stopPrank();
     }
 
     function test_donateIsAdminOnly() public {
@@ -221,7 +321,7 @@ contract ProtocolVaultTest is TradingBase {
         uint256 nav0 = putVault.navUsd();
 
         // No short to cover: the vault buys put100 outright and holds the tokens.
-        (uint32 bid, uint64 avail) = putVault.quote(put100, Side.Buy, 20);
+        (uint32 bid, uint64 avail) = putVault.quote(put100, Side.Buy, 20, address(0));
         assertGt(bid, 0);
         assertEq(avail, 20);
         assertEq(_sell(bob, put100, 20, 1), 20);
@@ -244,6 +344,27 @@ contract ProtocolVaultTest is TradingBase {
         assertEq(usdc.balanceOf(address(putVault)), 0, "nothing idle in the vault");
     }
 
+    /// Regression: donateUsdc on a USDC vault must not shrink the vault's unlimited approval to
+    /// Clearing, or the next roll cannot redeposit the payout of the longs it holds.
+    function test_donateToPutVaultKeepsRollWorking() public {
+        vm.prank(lp);
+        putVault.requestDeposit(100_000e6);
+        putVault.rollEpoch(0);
+        _give(admin, usdc, 1_000e6);
+        vm.startPrank(admin);
+        usdc.approve(address(putVault), 1_000e6);
+        putVault.donateUsdc(1_000e6);
+        vm.stopPrank();
+        assertEq(usdc.allowance(address(putVault), address(clr)), type(uint256).max);
+
+        assertEq(_sell(bob, put100, 20, 1), 20);
+        _expireAt(95_000);
+        uint256 freeBefore = clr.freeBalance(address(putVault), address(usdc));
+        putVault.rollEpoch(FRI_NOV06);
+        assertEq(token.balanceOf(address(putVault), put100), 0);
+        assertGt(clr.freeBalance(address(putVault), address(usdc)), freeBefore);
+    }
+
     function test_longCapPerSeries() public {
         vm.prank(lp);
         putVault.requestDeposit(500_000e6);
@@ -251,7 +372,7 @@ contract ProtocolVaultTest is TradingBase {
         vm.prank(admin);
         putVault.setRisk(500, 2_000, 30, 200, 30 minutes, 2 hours, 10_000);
         assertEq(_sell(bob, put100, 50, 1), 30);
-        (, uint64 avail) = putVault.quote(put100, Side.Buy, 10);
+        (, uint64 avail) = putVault.quote(put100, Side.Buy, 10, address(0));
         assertEq(avail, 0);
     }
 
@@ -260,36 +381,114 @@ contract ProtocolVaultTest is TradingBase {
         vm.prank(admin);
         callVault.setRisk(500, 2_000, 30, 200, 1 hours, 2 hours, 10_000);
         assertEq(_buy(alice, call110, 50, 1000), 30);
-        (, uint64 avail) = callVault.quote(call110, Side.Sell, 1);
+        (, uint64 avail) = callVault.quote(call110, Side.Sell, 1, address(0));
         assertEq(avail, 0);
     }
 
     function test_noQuoteWhenStaleOrClose() public {
         _seedCallVault(1e8);
         vm.warp(block.timestamp + 16 minutes);
-        (, uint64 avail) = callVault.quote(call110, Side.Sell, 10);
+        (, uint64 avail) = callVault.quote(call110, Side.Sell, 10, address(0));
         assertEq(avail, 0, "stale vol");
 
         _pushVol(500_000);
         vm.warp(block.timestamp + 3 hours);
         _pushVol(500_000);
-        (, avail) = callVault.quote(call110, Side.Sell, 10);
+        (, avail) = callVault.quote(call110, Side.Sell, 10, address(0));
         assertEq(avail, 0, "stale spot");
 
         vm.prank(admin);
         btcFeed.pushPrice(104_000e8);
-        (, avail) = callVault.quote(call110, Side.Sell, 10);
+        (, avail) = callVault.quote(call110, Side.Sell, 10, address(0));
         assertEq(avail, 10);
 
         vm.prank(admin);
         callVault.pause(true);
-        (, avail) = callVault.quote(call110, Side.Sell, 10);
+        (, avail) = callVault.quote(call110, Side.Sell, 10, address(0));
         assertEq(avail, 0, "paused");
+    }
+
+    // ---------------------------------------------------------------- stale vol: closing only
+
+    function test_staleVolLetsLongsSellBackAtTwiceTheSpread() public {
+        _seedCallVault(1e8);
+        _buy(alice, call110, 10, 500);
+        (uint32 freshBid,) = callVault.quote(call110, Side.Buy, 50, alice);
+        assertEq(freshBid, 393);
+
+        vm.warp(block.timestamp + 16 minutes); // keeper behind: the vol is stale
+        assertFalse(ivFeed.isFresh(BTC, FRI_NOV06));
+        (, uint64 avail) = callVault.quote(call110, Side.Buy, 50, address(0));
+        assertEq(avail, 0, "nobody in particular: no quote");
+        (, avail) = callVault.quote(call110, Side.Buy, 50, bob);
+        assertEq(avail, 0, "bob holds nothing: selling would open a short");
+        (, avail) = callVault.quote(call110, Side.Sell, 50, alice);
+        assertEq(avail, 0, "alice has no short: buying would open a long");
+
+        (uint32 bid, uint64 forAlice) = callVault.quote(call110, Side.Buy, 50, alice);
+        assertEq(forAlice, 10, "her whole long");
+        assertEq(bid, 373, "393 less another 5%");
+
+        vm.expectRevert();
+        _sell(bob, call110, 5, 1); // would write a new short at a stale vol
+
+        assertEq(_sell(alice, call110, 25, 1), 10);
+        assertEq(token.balanceOf(alice, call110), 0);
+        assertEq(clr.shortOf(alice, call110), 0, "she wrote nothing");
+        assertEq(clr.shortOf(address(callVault), call110), 0);
+        _assertBacked(call110);
+    }
+
+    function test_staleVolLetsShortsBuyBack() public {
+        _seedCallVault(1e8);
+        _give(admin, usdc, 10_000e6);
+        vm.startPrank(admin);
+        usdc.approve(address(callVault), 10_000e6);
+        callVault.donateUsdc(10_000e6);
+        vm.stopPrank();
+        _deposit(bob, wbtc, 1e8);
+        assertEq(_sell(bob, call110, 5, 1), 5); // bob writes 5 to the vault
+        assertEq(clr.shortOf(bob, call110), 5);
+        (uint32 freshAsk,) = callVault.quote(call110, Side.Sell, 5, bob);
+
+        vm.warp(block.timestamp + 16 minutes);
+        (uint32 ask, uint64 avail) = callVault.quote(call110, Side.Sell, 50, bob);
+        assertEq(avail, 5, "his whole short");
+        assertEq(ask, uint256(freshAsk) * 10_500 / 10_000, "ask another 5% up");
+        (, avail) = callVault.quote(call110, Side.Sell, 50, alice);
+        assertEq(avail, 0, "alice has no short");
+
+        assertEq(_buy(bob, call110, 50, 1_000), 5);
+        assertEq(clr.shortOf(bob, call110), 0);
+        assertEq(token.balanceOf(bob, call110), 0, "no new long");
+        _assertBacked(call110);
+    }
+
+    function test_staleVolClosingEndsAfterSixHours() public {
+        _seedCallVault(1e8);
+        _buy(alice, call110, 10, 500);
+        vm.warp(block.timestamp + 6 hours);
+        vm.prank(admin);
+        btcFeed.pushPrice(104_000e8); // spot itself stays fresh
+        (, uint64 avail) = callVault.quote(call110, Side.Buy, 50, alice);
+        assertEq(avail, 10, "6 h old: still closable");
+        vm.warp(block.timestamp + 1);
+        (, avail) = callVault.quote(call110, Side.Buy, 50, alice);
+        assertEq(avail, 0, "older: no quote at all");
+    }
+
+    function test_fillRestingNeedsFreshVol() public {
+        _seedCallVault(1e8);
+        _deposit(mm, usdc, 100_000e6);
+        _bid(mm, call110, 600, 5); // above the vault ask
+        vm.warp(block.timestamp + 16 minutes);
+        vm.expectRevert(ProtocolVault.InvalidAmount.selector);
+        callVault.fillResting(call110, Side.Sell, 5);
     }
 
     function test_noQuoteForOtherType() public {
         _seedCallVault(1e8);
-        (, uint64 avail) = callVault.quote(put100, Side.Sell, 10);
+        (, uint64 avail) = callVault.quote(put100, Side.Sell, 10, address(0));
         assertEq(avail, 0);
     }
 
@@ -406,7 +605,7 @@ contract ProtocolVaultTest is TradingBase {
     function test_expiryCapSpreadsCollateralAcrossExpiries() public {
         _seedCallVault(1e8); // 100 lots of collateral, half of it per expiry by default
         assertEq(callVault.maxExpiryBps(), 5_000);
-        (, uint64 avail) = callVault.quote(call110, Side.Sell, 100);
+        (, uint64 avail) = callVault.quote(call110, Side.Sell, 100, address(0));
         assertEq(avail, 50);
         assertEq(_buy(alice, call110, 100, 2000), 50);
 
@@ -416,7 +615,7 @@ contract ProtocolVaultTest is TradingBase {
         vm.prank(keeper);
         registry.addStrikes(BTC, FRI_NOV06, k);
         uint256 call120 = SeriesId.encode(Series(BTC, OptionType.Call, FRI_NOV06, 120000));
-        (, avail) = callVault.quote(call120, Side.Sell, 10);
+        (, avail) = callVault.quote(call120, Side.Sell, 10, address(0));
         assertEq(avail, 0);
 
         // A later expiry still gets half of what is free.
@@ -424,7 +623,7 @@ contract ProtocolVaultTest is TradingBase {
         registry.createExpiry(BTC, FRI_NOV27, k);
         _pushVolFor(FRI_NOV27);
         uint256 nov27 = registry.listSeries(BTC, FRI_NOV27)[0];
-        (, avail) = callVault.quote(nov27, Side.Sell, 100);
+        (, avail) = callVault.quote(nov27, Side.Sell, 100, address(0));
         assertEq(avail, 25);
     }
 
@@ -488,5 +687,62 @@ contract ProtocolVaultTest is TradingBase {
         assertLe(outB, b);
         assertApproxEqAbs(outA, a, 2);
         assertApproxEqAbs(outB, b, 2);
+    }
+
+    // ------------------------------------------------------------ Dec 6 2026 contract review
+
+    function _seedPutVault(uint256 amount) internal {
+        vm.prank(lp);
+        putVault.requestDeposit(amount);
+        putVault.rollEpoch(0);
+        vm.prank(lp);
+        putVault.claim();
+    }
+
+    /// The vault must not value its open options at a spot older than its own maxSpotAge.
+    function test_navRefusesStaleSpot() public {
+        _seedPutVault(500_000e6);
+        assertGt(_buy(alice, put100, 5, 2000), 0);
+        vm.warp(block.timestamp + 3 hours); // spot is now 3 h old: under the oracle's 26 h, over the vault's 2 h
+        _pushVol(500_000);
+        vm.expectRevert(abi.encodeWithSelector(ProtocolVault.StaleSpot.selector, BTC));
+        putVault.navUsd();
+    }
+
+    function test_setRiskRejectsZeroSpread() public {
+        vm.prank(admin);
+        vm.expectRevert(ProtocolVault.InvalidConfig.selector);
+        putVault.setRisk(0, 2_000, 1_000, 200, 1 hours, 2 hours, 5_000);
+    }
+
+    /// After settlement both legs must go through redeem / claimShort, which charge the settlement fee.
+    function test_netPositionsOnlyBeforeSettlement() public {
+        _deposit(mm, wbtc, 1e8);
+        _ask(mm, call110, 250, 10);
+        _buy(alice, call110, 10, 250);
+        vm.prank(alice);
+        token.safeTransferFrom(alice, mm, call110, 4, "");
+        _expireAt(120_000);
+        vm.prank(mm);
+        vm.expectRevert(abi.encodeWithSelector(IClearing.SeriesNotTradable.selector, call110));
+        clr.netPositions(call110);
+    }
+
+    /// A busy window: 600 rounds in the last 30 minutes still settles by TWAP.
+    function test_twapWalksSixHundredRounds() public {
+        uint64 start = FRI_NOV06 - 30 minutes;
+        vm.warp(FRI_NOV06);
+        vm.startPrank(admin);
+        btcFeed.pushPriceAt(100_000e8, start - 10);
+        for (uint256 i; i < 600; ++i) {
+            btcFeed.pushPriceAt(int256(100_000e8 + (i % 2) * 100e8), uint64(start + i * 3));
+        }
+        vm.stopPrank();
+        (uint80 latest,,,,) = btcFeed.latestRoundData();
+        uint256 g = gasleft();
+        uint256 p = oracle.finalize(BTC, FRI_NOV06, latest);
+        emit log_named_uint("finalize gas, 600 rounds", g - gasleft());
+        assertGt(p, 100_000e8);
+        assertLt(p, 100_100e8);
     }
 }

@@ -7,6 +7,7 @@ import {StopOrders} from "../src/core/StopOrders.sol";
 import {IvFeed} from "../src/core/IvFeed.sol";
 import {IIvFeed} from "../src/interfaces/IIvFeed.sol";
 import {IOrderBook} from "../src/interfaces/IOrderBook.sol";
+import {IAgentRegistry} from "../src/interfaces/IAgentRegistry.sol";
 import {IClearing} from "../src/interfaces/IClearing.sol";
 import {ISeriesRegistry} from "../src/interfaces/ISeriesRegistry.sol";
 import {Side} from "../src/types/DerstarTypes.sol";
@@ -29,6 +30,7 @@ contract StopOrdersTest is TradingBase {
         bytes32 role = book.EXECUTOR_ROLE();
         vm.prank(admin);
         book.grantRole(role, address(stops));
+        agents.init(address(book), address(stops), registry, oracle, ivFeed);
     }
 
     function setUp() public override {
@@ -204,5 +206,48 @@ contract StopOrdersTest is TradingBase {
         );
         vm.prank(carol);
         book.takeFor(bob, call110, Side.Sell, 10, 1);
+    }
+
+    // ------------------------------------------------------------ API wallets
+
+    function test_agentPlacesAndCancelsStopForOwner() public {
+        _bobLong();
+        vm.prank(bob);
+        agents.setAgent(bot, uint64(block.timestamp + 1 days));
+        vm.prank(bot);
+        uint64 id = stops.placeAs(bob, call110, Side.Sell, 10, 300, 250);
+        assertEq(stops.getStop(id).owner, bob);
+        assertEq(stops.stopCount(bob), 1);
+        vm.prank(bot);
+        stops.cancel(id);
+        assertEq(stops.stopCount(bob), 0);
+    }
+
+    function test_strangerCannotPlaceStopForOwner() public {
+        _bobLong();
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(IOrderBook.NotAgent.selector, bob, alice));
+        stops.placeAs(bob, call110, Side.Sell, 10, 300, 250);
+        uint64 id = _place(bob, Side.Sell, 10, 300, 200);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(StopOrders.NotStopOwner.selector, id));
+        stops.cancel(id);
+    }
+
+    /// An agent's stop limit must sit within the band (default 20%) of its trigger.
+    function test_agentStopLimitNearItsTrigger() public {
+        _bobLong();
+        vm.prank(bob);
+        agents.setAgent(bot, uint64(block.timestamp + 1 days));
+        vm.prank(bot);
+        vm.expectRevert(abi.encodeWithSelector(IAgentRegistry.PriceOutOfBand.selector, call110, uint32(200), 300));
+        stops.placeAs(bob, call110, Side.Sell, 10, 300, 200);
+        // A trigger already hit (300 above the 414 mark is not; 600 is) fires at once: limit 1 is refused.
+        vm.prank(bot);
+        vm.expectRevert(abi.encodeWithSelector(IAgentRegistry.PriceOutOfBand.selector, call110, uint32(1), 600));
+        stops.placeAs(bob, call110, Side.Sell, 10, 600, 1);
+        // The owner itself is not limited.
+        vm.prank(bob);
+        stops.placeAs(bob, call110, Side.Sell, 10, 300, 1);
     }
 }

@@ -141,7 +141,9 @@ contract Clearing is IClearing, AccessControl, ReentrancyGuard {
 
     /// @notice Burns option tokens against the caller's own short in the same series and frees
     /// the collateral. Needed because tokens can arrive by plain ERC-1155 transfer.
+    /// Only before settlement: after it, the long redeems and the short claims, each paying its settlement fee.
     function netPositions(uint256 seriesId) external nonReentrant {
+        if (registry.stateOf(seriesId) != SeriesState.Active) revert SeriesNotTradable(seriesId);
         uint64 shortLots = shortOf[msg.sender][seriesId];
         uint256 held = token.balanceOf(msg.sender, seriesId);
         // forge-lint: disable-next-line(unsafe-typecast) -- held is below a uint64 here
@@ -396,9 +398,16 @@ contract Clearing is IClearing, AccessControl, ReentrancyGuard {
         }
     }
 
+    /// @dev A vault taker (OrderBook.fillFromVault) settles from its free balance, as a vault maker does.
     function _netTransfer(address taker, address tkn, uint256 inAmt, uint256 outAmt) internal {
-        if (inAmt > outAmt) IERC20(tkn).safeTransferFrom(taker, address(this), inAmt - outAmt);
-        else if (outAmt > inAmt) IERC20(tkn).safeTransfer(taker, outAmt - inAmt);
+        if (isVault[taker]) {
+            if (inAmt > outAmt) _debitFree(taker, tkn, inAmt - outAmt);
+            else freeBalance[taker][tkn] += outAmt - inAmt;
+        } else if (inAmt > outAmt) {
+            IERC20(tkn).safeTransferFrom(taker, address(this), inAmt - outAmt);
+        } else if (outAmt > inAmt) {
+            IERC20(tkn).safeTransfer(taker, outAmt - inAmt);
+        }
     }
 
     function _consumeBidReserve(uint64 orderId, address maker, uint256 amount) internal {
@@ -581,6 +590,10 @@ contract Clearing is IClearing, AccessControl, ReentrancyGuard {
 
     /// @notice Settlement fee reserve that every long lot of `seriesId` carries, in USDC.
     /// Paid by whoever receives the lot, handed back when it is sold on, burned or settled.
+    function openLots(address account, uint256 seriesId, bool long) external view returns (uint256) {
+        return long ? token.balanceOf(account, seriesId) : shortOf[account][seriesId];
+    }
+
     function reservePerLot(uint256 seriesId) public view returns (uint256) {
         Series memory s = SeriesId.decode(seriesId);
         return _ceilDiv(uint256(s.strike) * SETTLEMENT_RESERVE_PPM, registry.config(s.underlying).lotsPerContract);

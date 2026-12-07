@@ -12,6 +12,7 @@ import {IClearing} from "../interfaces/IClearing.sol";
 import {ISeriesRegistry} from "../interfaces/ISeriesRegistry.sol";
 import {IOracleAdapter} from "../interfaces/IOracleAdapter.sol";
 import {IIvFeed} from "../interfaces/IIvFeed.sol";
+import {IOrderBook} from "../interfaces/IOrderBook.sol";
 import {Series, Side, OptionType, SeriesState, UnderlyingConfig} from "../types/DerstarTypes.sol";
 import {SeriesId} from "../libraries/SeriesId.sol";
 import {BlackScholes} from "../libraries/BlackScholes.sol";
@@ -56,6 +57,10 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     uint32 public minTimeToExpiry = 1 hours;
     uint32 public maxSpotAge = 2 hours;
     bool public paused;
+    /// @notice While an expiry's vol is stale (keeper behind, venues disagree), the vault still lets
+    /// holders close at the last published smile, for up to this long after it was published, at
+    /// twice the usual spread. New positions wait for a fresh vol.
+    uint256 public constant MAX_STALE_AGE = 6 hours;
 
     // Epochs
     struct Request {
@@ -83,6 +88,9 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     /// @notice Index into registry.listExpiries(u) before which every expiry is collected.
     /// Keeps NAV and rolls proportional to open expiries, not to the whole history.
     mapping(uint8 => uint256) public scanFrom;
+    /// @notice The vault's capital in `asset` after the last roll: free plus collateral locked in open
+    /// expiries (deposits and redemptions move only at a roll). Prices rise with the share of it in use.
+    uint256 public capitalAtRoll;
 
     event DepositRequested(address indexed user, uint256 assets, uint32 epoch);
     event RedeemRequested(address indexed user, uint256 shares, uint32 epoch);
@@ -104,6 +112,7 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     error NothingToCancel();
     error EpochNotReady(uint64 expiry);
     error StaleVol(uint256 seriesId);
+    error StaleSpot(uint8 underlying);
 
     constructor(
         string memory name_,
@@ -134,12 +143,32 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
 
     // ================================================================ quoting
 
-    function quote(uint256 seriesId, Side vaultSide, uint64 lots) external view returns (uint32, uint64) {
+    /// @inheritdoc IQuoteVault
+    function quote(uint256 seriesId, Side vaultSide, uint64 lots, address taker) public view returns (uint32, uint64) {
         if (paused || lots == 0) return (0, 0);
         Series memory s = SeriesId.decode(seriesId);
         if (s.optType != optType || !serves[s.underlying]) return (0, 0);
         if (block.timestamp + minTimeToExpiry > s.expiry) return (0, 0);
-        if (!ivFeed.isFresh(s.underlying, s.expiry)) return (0, 0);
+        uint256 f = ivFeed.freshness(s.underlying, s.expiry, MAX_STALE_AGE);
+        if (f > 1 || (f == 1 && taker == address(0))) return (0, 0);
+        if (f == 1) {
+            // Stale vol, closing only: a long `taker` holds (the vault buys) or a short they owe (the vault sells).
+            uint256 open = clearing.openLots(taker, seriesId, vaultSide == Side.Buy);
+            // forge-lint: disable-next-line(unsafe-typecast) -- below lots, a uint64
+            if (open < lots) lots = uint64(open);
+            if (lots == 0) return (0, 0);
+        }
+        (uint32 ticks, uint64 avail) = _priced(seriesId, vaultSide, lots);
+        if (f == 0 || avail == 0) return (ticks, avail);
+        // ... and at twice the spread: the vault asks spreadBps more and bids spreadBps less.
+        uint256 t = uint256(ticks) * (vaultSide == Side.Sell ? BPS + spreadBps : BPS - spreadBps) / BPS;
+        if (t == 0 || t > MAX_TICK) return (0, 0);
+        // forge-lint: disable-next-line(unsafe-typecast) -- bounded by MAX_TICK
+        return (uint32(t), avail);
+    }
+
+    function _priced(uint256 seriesId, Side vaultSide, uint64 lots) internal view returns (uint32, uint64) {
+        Series memory s = SeriesId.decode(seriesId);
         (bool ok, uint256 spot) = _freshSpot(s.underlying);
         if (!ok) return (0, 0);
 
@@ -154,6 +183,18 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
         return _bid(uint256(s.strike) * 600 + spot * 3 / 1e6, cfg, fairUsdc, room, lots);
     }
 
+    /// @notice Takes the resting orders of `seriesId` that this vault's quote reaches: the vault trades
+    /// as a taker (OrderBook.takeFor, so the book needs EXECUTOR_ROLE for this vault), at the orders'
+    /// own prices, up to what it quotes now, paying from its Clearing balance. Anyone may call it (a
+    /// keeper does): a limit order no longer waits for a live counterparty once the vault's price meets it.
+    /// `lots`: the size to quote for, usually the crossing orders' total (a bigger size quotes a higher
+    /// ask). Reverts when nothing crosses.
+    function fillResting(uint256 seriesId, Side vaultSide, uint64 lots) external nonReentrant returns (uint64 filled) {
+        (uint32 price, uint64 avail) = quote(seriesId, vaultSide, lots, address(0));
+        if (avail == 0) revert InvalidAmount();
+        return IOrderBook(clearing.orderBook()).takeFor(address(this), seriesId, vaultSide, avail, price);
+    }
+
     function _ask(uint256 seriesId, UnderlyingConfig memory cfg, uint256 fairUsdc, uint64 oi, uint64 lots)
         internal
         view
@@ -161,13 +202,21 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     {
         uint64 avail = _min(lots, maxLotsPerTrade);
         avail = _min(avail, maxOIPerSeries > oi ? maxOIPerSeries - oi : 0);
-        uint256 byCollateral = _writable(seriesId);
+        (uint256 byCollateral, uint256 perLot, uint256 free) = _writable(seriesId);
         // forge-lint: disable-next-line(unsafe-typecast) -- below avail, a uint64
         if (byCollateral < avail) avail = uint64(byCollateral);
         if (avail == 0) return (0, 0);
 
-        // Spread grows with utilisation after this trade: spread + utilBps * util^2
+        // Spread grows with utilisation after this trade: spread + utilBps * util^2. Utilisation is the
+        // higher of this series' open interest against its cap and the share of the whole vault's
+        // capital locked, so many mid-sized trades across series and expiries raise prices too.
         uint256 util = uint256(oi + avail) * BPS / maxOIPerSeries;
+        uint256 cap = capitalAtRoll;
+        if (cap > 0) {
+            uint256 used = (cap > free ? cap - free : 0) + avail * perLot;
+            uint256 vaultUtil = used >= cap ? BPS : used * BPS / cap;
+            if (vaultUtil > util) util = vaultUtil;
+        }
         uint256 markup = BPS + spreadBps + uint256(utilBps) * util * util / (BPS * BPS);
         uint256 ticks = _ceilDiv(fairUsdc * markup, BPS * cfg.tickSize);
         if (ticks == 0) ticks = 1;
@@ -178,14 +227,15 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
 
     /// @dev Lots of `seriesId` the vault can still write. Concentration cap: one expiry may lock at
     /// most maxExpiryBps of the free collateral plus what is already locked in that expiry.
-    function _writable(uint256 seriesId) internal view returns (uint256) {
-        (, uint256 perLot) = registry.collateralPerLot(seriesId);
-        uint256 free = clearing.freeBalance(address(this), asset);
+    /// Also returns the collateral per lot and the free collateral.
+    function _writable(uint256 seriesId) internal view returns (uint256, uint256 perLot, uint256 free) {
+        (, perLot) = registry.collateralPerLot(seriesId);
+        free = clearing.freeBalance(address(this), asset);
         uint256 here = _lockedIn(seriesId);
         uint256 cap = (free + here) * maxExpiryBps / BPS;
-        if (cap <= here) return 0;
+        if (cap <= here) return (0, perLot, free);
         cap -= here;
-        return (cap < free ? cap : free) / perLot;
+        return ((cap < free ? cap : free) / perLot, perLot, free);
     }
 
     /// @dev Collateral this vault has locked in the expiry of `seriesId`, in `asset`.
@@ -197,6 +247,23 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
             if (lots == 0) continue;
             (, uint256 perLot) = registry.collateralPerLot(ids[j]);
             sum += lots * perLot;
+        }
+    }
+
+    /// @dev Collateral locked in every expiry not collected yet, in `asset` (once per roll).
+    function _lockedOpen() internal view returns (uint256 sum) {
+        for (uint256 i; i < _underlyings.length; ++i) {
+            uint8 u = _underlyings[i];
+            uint64[] memory expiries = registry.listExpiries(u);
+            for (uint256 x = scanFrom[u]; x < expiries.length; ++x) {
+                uint256[] memory ids = registry.listSeries(u, expiries[x]);
+                for (uint256 j; j < ids.length; ++j) {
+                    uint64 lots = clearing.shortOf(address(this), ids[j]);
+                    if (lots == 0) continue;
+                    (, uint256 perLot) = registry.collateralPerLot(ids[j]);
+                    sum += lots * perLot;
+                }
+            }
         }
     }
 
@@ -342,6 +409,7 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
         e.navPerShare = navPerShare;
         _processRedeems(e, navPerShare, assetPx);
         _processDeposits(e, navPerShare, assetPx);
+        capitalAtRoll = clearing.freeBalance(address(this), asset) + _lockedOpen();
 
         emit EpochRolled(epoch, settledExpiry, nav, navPerShare);
         ++epoch;
@@ -416,7 +484,9 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
 
         for (uint256 i; i < _underlyings.length; ++i) {
             uint8 u = _underlyings[i];
-            (, uint256 spot) = _freshSpot(u);
+            (bool ok, uint256 spot) = _freshSpot(u);
+            // A spot older than maxSpotAge must not price the vault's open options (0 = unusable).
+            if (!ok) spot = 0;
             uint64[] memory expiries = registry.listExpiries(u);
             for (uint256 x = scanFrom[u]; x < expiries.length; ++x) {
                 nav += _expiryValue(u, expiries[x], spot, assetPx);
@@ -443,6 +513,7 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
                 value = _usd(clearing.payoffPerLot(ids[j]), assetPx);
             } else {
                 if (expiry > block.timestamp && !ivFeed.isFresh(u, expiry)) revert StaleVol(ids[j]);
+                if (spot == 0) revert StaleSpot(u);
                 value = _fairUsdc(s, spot) * 1e12 / lpc;
             }
             v += SafeCast.toInt256(locked + held * value) - SafeCast.toInt256(lots * value);
@@ -468,9 +539,24 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
     /// @notice Adds USDC to the vault's Clearing balance as a gift to its LPs. A call vault earns
     /// USDC only by selling; this lets it bid (buy options) from the start.
     function donateUsdc(uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        IERC20(usdc).safeTransferFrom(msg.sender, address(this), amount);
-        IERC20(usdc).forceApprove(address(clearing), amount);
-        clearing.deposit(usdc, amount);
+        _donate(usdc, amount);
+    }
+
+    /// @notice Adds the vault's own asset (WBTC / WETH for a call vault) to its free balance at once,
+    /// without waiting for the next roll. Like donateUsdc: no shares are minted, so the gift raises
+    /// the NAV of the shares already out.
+    function donateAsset(uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _donate(asset, amount);
+    }
+
+    function _donate(address tkn, uint256 amount) internal {
+        IERC20(tkn).safeTransferFrom(msg.sender, address(this), amount);
+        // The vault asset already has the constructor's unlimited approval, which the roll needs to
+        // redeposit payouts. Re-approving `amount` would overwrite it and leave 0 after this deposit
+        // (testnet put vault, Dec 2026: every roll then reverted ERC20InsufficientAllowance).
+        if (tkn != asset) IERC20(tkn).forceApprove(address(clearing), amount);
+        clearing.deposit(tkn, amount);
+        if (tkn == asset) capitalAtRoll += amount; // the vault's capital grows at once
     }
 
     function setServes(uint8 underlying, bool on) external onlyRole(DEFAULT_ADMIN_ROLE) {
@@ -496,7 +582,11 @@ contract ProtocolVault is IQuoteVault, ERC20, AccessControl, ReentrancyGuard {
         uint32 spotAge,
         uint16 expiryBps
     ) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        if (spread >= BPS || maxOI == 0 || maxPerTrade == 0 || spotAge == 0 || expiryBps == 0 || expiryBps > BPS) {
+        // spread > 0 keeps the vault's ask above its bid, so fillResting can never trade the vault with itself.
+        if (
+            spread == 0 || spread >= BPS || maxOI == 0 || maxPerTrade == 0 || spotAge == 0 || expiryBps == 0
+                || expiryBps > BPS
+        ) {
             revert InvalidConfig();
         }
         (spreadBps, utilBps, maxOIPerSeries, maxLotsPerTrade, minTimeToExpiry, maxSpotAge, maxExpiryBps) =
